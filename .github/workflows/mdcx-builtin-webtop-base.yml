@@ -1,16 +1,16 @@
 name: Image mdcx-builtin-webtop-base CI
 
-run-name: Image mdcx-builtin-webtop-base CI [stage=${{ github.event.inputs.stage || 'prod' }}]
+run-name: Image mdcx-builtin-webtop-base CI [stage=${{ github.event.inputs.stage || (contains(github.event.workflow_run.display_title, 'stage=dev') && 'dev' || 'prod') }}]
 
 on:
   push:
     branches:
       - none
 
-  # workflow_run:
-  #   workflows: [Image build-mdcx CI]
-  #   types: [completed]
-  #   branches: [main]
+  workflow_run:
+    workflows: [Image build-mdcx CI]
+    types: [completed]
+    branches: [main]
     
   workflow_dispatch:
     inputs:
@@ -50,6 +50,9 @@ jobs:
       -
         name: Prepare build info
         id: buildInfo
+        env:
+          WORKFLOW_RUN_TITLE: ${{ github.event.workflow_run.display_title }}
+          WORKFLOW_RUN_NAME: ${{ github.event.workflow_run.name }}
         run: |
           STAGE=${{ github.event.inputs.stage }}
           STAGE=${STAGE:-prod}
@@ -61,8 +64,7 @@ jobs:
           BASE_IMAGE_TAG=${BASE_IMAGE_TAG:-v2-latest-pyqt6}
 
           if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
-            WORKFLOW_RUN_JSON='${{ toJson(github.event.workflow_run) }}'
-            if echo "$WORKFLOW_RUN_JSON" | grep -q 'stage=dev'; then
+            if [[ "$WORKFLOW_RUN_TITLE" == *"stage=dev"* || "$WORKFLOW_RUN_NAME" == *"stage=dev"* ]]; then
               STAGE=dev
               BIN_TAG=v2-latest-dev-pyqt6
               BASE_IMAGE_TAG=v2-latest-dev-pyqt6
@@ -155,7 +157,7 @@ jobs:
           message: |
             🎉 Workflow: ${{ github.workflow }} is completed!
 
-            🔘 Stage: ${{ github.event.inputs.stage }}
+            🔘 Stage: ${{ steps.buildInfo.outputs.STAGE }}
 
             📦 Dockerfile: ${{ env.IMAGE_BASE }}/Dockerfile.${{ env.IMAGE_KEY }}
             📦 Build Args:

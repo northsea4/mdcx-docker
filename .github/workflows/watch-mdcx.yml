@@ -42,18 +42,27 @@ jobs:
         name: Checkout
         uses: actions/checkout@v3
       -
-        name: Install apt packages
-        run: sudo apt-get install -y jq
-      -
         name: Check if there is a new MDCx release
         id: check
         env:
-          GITHUB_CURRENT_REPO: ${{ env.GITHUB_CURRENT_REPO }}
-          GITHUB_API_TOKEN: ${{ env.GITHUB_API_TOKEN }}
-          CURL_VERBOSE: '-s'
+          GH_TOKEN: ${{ env.GITHUB_API_TOKEN }}
+          CURRENT_REPO: ${{ env.GITHUB_OWNER }}/${{ env.GITHUB_CURRENT_REPO }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "❌ GH_TOKEN（secrets.MY_GITHUB_TOKEN）为空，请检查仓库 Secrets 配置。" >&2
+            exit 1
+          fi
+
+          if ! gh api user >/dev/null; then
+            echo "❌ GH_TOKEN 无效或已过期，请更新 secrets.MY_GITHUB_TOKEN。" >&2
+            exit 1
+          fi
+          echo "✅ GH_TOKEN 校验通过"
+
           source scripts/base.sh
-          source scripts/github.sh
           source scripts/release-utils.sh
 
           VAR_VERSION="MDCX_LATEST_VERSION"
@@ -64,10 +73,10 @@ jobs:
 
           # 回退读取仓库根目录 .env
           if [[ -z "$REPO" && -f .env ]]; then
-            REPO=$(grep -E '^MDCX_SRC_REPO=' .env | tail -n1 | cut -d '=' -f2-)
+            REPO=$(grep -E '^MDCX_SRC_REPO=' .env | tail -n1 | cut -d '=' -f2- || true)
           fi
           if [[ -z "$TAG_NAME" && -f .env ]]; then
-            TAG_NAME=$(grep -E '^MDCX_SRC_TAG=' .env | tail -n1 | cut -d '=' -f2-)
+            TAG_NAME=$(grep -E '^MDCX_SRC_TAG=' .env | tail -n1 | cut -d '=' -f2- || true)
           fi
 
           if [[ -z "$TAG_NAME" ]]; then
@@ -85,76 +94,93 @@ jobs:
           fi
           echo "✅ 使用版本标签: $TAG_NAME"
 
-          info=$(get_release_info "$REPO" "$TAG_NAME")
-          if [[ $? -ne 0 ]]; then
-            echo "❌ 获取仓库 ${REPO} 中 tag_name=${TAG_NAME} 的release信息失败！"
+          if ! info=$(get_release_info "$REPO" "$TAG_NAME"); then
+            echo "❌ 获取仓库 ${REPO} 中 tag_name=${TAG_NAME} 的release信息失败！" >&2
+            [[ -n "$info" ]] && echo "$info" >&2
             exit 1
-          else
-            echo "✅ 获取仓库 ${REPO} 中 tag_name=${TAG_NAME} 的release信息成功！"
           fi
-          echo $info | jq
+          echo "✅ 获取仓库 ${REPO} 中 tag_name=${TAG_NAME} 的release信息成功！"
+          printf '%s\n' "$info" | jq
 
           # 发布时间
-          published_at=$(printf '%s' $info | jq -r ".published_at")
+          published_at=$(printf '%s' "$info" | jq -er '.published_at')
           echo "📅 发布时间: $published_at"
 
           # 版本号
-          release_version=$(printf '%s' $info | jq -r ".release_version")
+          release_version=$(printf '%s' "$info" | jq -er '.release_version')
           echo "🔢 版本号: $release_version"
 
-          newVersion=""
-          newTime=""
-          hasNewVersion=false
+          if [[ -z "$published_at" || -z "$release_version" ]]; then
+            echo "❌ 解析 release 的 published_at 或 release_version 为空！" >&2
+            exit 1
+          fi
 
           # 获取最新版本信息
           newVersion="$release_version"
           newTime="$published_at"
+          hasNewVersion=false
 
           # 获取已记录的版本信息
-          latestVersion=$(getVariable $VAR_VERSION)
-          latestTime=$(getVariable $VAR_TIME)
+          if ! latestVersion=$(gh variable get "$VAR_VERSION" --repo "$CURRENT_REPO"); then
+            echo "❌ 读取仓库变量 ${VAR_VERSION} 失败（请检查变量是否存在以及 token 是否具备 Actions Variables 读取权限）。" >&2
+            exit 1
+          fi
+          if ! latestTime=$(gh variable get "$VAR_TIME" --repo "$CURRENT_REPO"); then
+            echo "❌ 读取仓库变量 ${VAR_TIME} 失败（请检查变量是否存在以及 token 是否具备 Actions Variables 读取权限）。" >&2
+            exit 1
+          fi
+          if [[ -z "$latestVersion" || -z "$latestTime" ]]; then
+            echo "❌ 读取到的仓库变量 ${VAR_VERSION} 或 ${VAR_TIME} 为空，中止检查以防误判。" >&2
+            exit 1
+          fi
           echo "📦 已记录的最新版本：$latestVersion"
           echo "📅 已记录的更新时间：$latestTime"
 
-          # 任意一个变量为空，都不视为新版本
-          if [[ -z "$latestVersion" || -z "$latestTime" ]]; then
-            hasNewVersion=false
-          else
-            # 如果版本号或者更新时间不同，视为新版本
-            if [[ "$newVersion" != "$latestVersion" || "$newTime" != "$latestTime" ]]; then
-              hasNewVersion=true
-            else
-              hasNewVersion=false
-            fi
+          # 如果版本号或者更新时间不同，视为新版本
+          if [[ "$newVersion" != "$latestVersion" || "$newTime" != "$latestTime" ]]; then
+            hasNewVersion=true
           fi
 
-
-          # 输出到GITHUB_OUTPUT 
-          echo "newVersion=$newVersion" >> $GITHUB_OUTPUT
-          echo "newTime=$newTime" >> $GITHUB_OUTPUT
-          echo "hasNewVersion=$hasNewVersion" >> $GITHUB_OUTPUT
-          echo "latestVersion=$latestVersion" >> $GITHUB_OUTPUT
-          echo "latestTime=$latestTime" >> $GITHUB_OUTPUT
-          echo "srcRepo=$REPO" >> $GITHUB_OUTPUT
-          echo "tagName=$TAG_NAME" >> $GITHUB_OUTPUT
-          # 当前时间
-          echo "currentTime=$(date '+%Y-%m-%d %H:%M:%S')" >> $GITHUB_OUTPUT
-          # 下次检查时间
-          echo "nextCheckTime=$(date -d "+${{ env.SCHEDULE_INTERVAL }} minutes" '+%Y-%m-%d %H:%M:%S')" >> $GITHUB_OUTPUT
-   
           if [[ "$hasNewVersion" == "true" ]]; then
             echo "🎉 发现新版本！"
             echo "📦 新版本号：$newVersion"
             echo "📅 更新时间：$newTime"
 
-            updateVariable $VAR_TIME "$newTime"
-
-            updateVariable $VAR_VERSION "$newVersion"
-
-            exit 0
+            if ! gh variable set "$VAR_TIME" --body "$newTime" --repo "$CURRENT_REPO"; then
+              echo "❌ 更新仓库变量 ${VAR_TIME} 失败（请检查 token 是否具备 Actions Variables 写权限）。" >&2
+              exit 1
+            fi
+            if ! gh variable set "$VAR_VERSION" --body "$newVersion" --repo "$CURRENT_REPO"; then
+              echo "❌ 更新仓库变量 ${VAR_VERSION} 失败（请检查 token 是否具备 Actions Variables 写权限）。" >&2
+              exit 1
+            fi
+            echo "✅ 已更新仓库变量 ${VAR_TIME} 和 ${VAR_VERSION}"
           else
             echo "🔎 没有新版本，等待下一次检查..."
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              echo "🔐 手动触发模式：执行仓库变量写权限自检（幂等回写 ${VAR_VERSION}）..."
+              if ! gh variable set "$VAR_VERSION" --body "$latestVersion" --repo "$CURRENT_REPO"; then
+                echo "❌ 仓库变量写权限自检失败：无法写入 ${VAR_VERSION}（请检查 secrets.MY_GITHUB_TOKEN 是否具备 Actions Variables 写权限）。" >&2
+                exit 1
+              fi
+              echo "✅ 仓库变量写权限自检通过"
+            fi
           fi
+
+          # 仅在所有校验和变量更新成功后写入 GITHUB_OUTPUT
+          {
+            echo "newVersion=$newVersion"
+            echo "newTime=$newTime"
+            echo "hasNewVersion=$hasNewVersion"
+            echo "latestVersion=$latestVersion"
+            echo "latestTime=$latestTime"
+            echo "srcRepo=$REPO"
+            echo "tagName=$TAG_NAME"
+            # 当前时间
+            echo "currentTime=$(date '+%Y-%m-%d %H:%M:%S')"
+            # 下次检查时间
+            echo "nextCheckTime=$(date -d "+${SCHEDULE_INTERVAL} minutes" '+%Y-%m-%d %H:%M:%S')"
+          } >> "$GITHUB_OUTPUT"
       -
         name: TG Notification - For new version
         uses: appleboy/telegram-action@master
@@ -183,41 +209,28 @@ jobs:
       -
         name: Trigger "Image build-mdcx CI"
         if: ${{ steps.check.outputs.hasNewVersion == 'true' }}
+        env:
+          GH_TOKEN: ${{ env.GITHUB_API_TOKEN }}
+          STAGE: ${{ github.event.inputs.isDev == 'true' && 'dev' || 'prod' }}
         run: |
-          # Personal Access Token
-          TOKEN="${{ env.GITHUB_API_TOKEN }}"
-
-          # GitHub Repo名称
-          REPO="${{ env.GITHUB_OWNER }}/${{ env.GITHUB_CURRENT_REPO }}"
-
-          # Workflow Name
-          WORKFLOW_NAME="Image build-mdcx CI"
-
-          # 根据名称获取workflow id
-          WORKFLOW_ID=$(curl -s -H "Authorization: Bearer ${TOKEN}" \
-          "https://api.github.com/repos/${REPO}/actions/workflows" \
-          | jq -r ".workflows | .[] | select(.name==\"${WORKFLOW_NAME}\") | .id")
-
-          if [[ -z "$WORKFLOW_ID" ]]; then
-            echo "❌ 获取workflow id失败！"
-            exit 1
-          else
-            echo "📦 workflow id：$WORKFLOW_ID"
-          fi
-
-          echo "🚀 触发构建..."
-          curl -L \
-            -X POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${TOKEN}"\
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            https://api.github.com/repos/${REPO}/actions/workflows/${WORKFLOW_ID}/dispatches \
-            -d '{"ref":"main","inputs":{"stage":"${{ github.event.inputs.isDev == 'true' && 'dev' || 'prod' }}"}}'
-
-          if [[ $? -ne 0 ]]; then
-            echo "❌ 触发构建失败！"
-            exit 1
-          fi
+          set -euo pipefail
+          echo "🚀 触发构建 (stage=${STAGE})..."
+          gh workflow run "Image build-mdcx CI" \
+            --repo "${{ env.GITHUB_OWNER }}/${{ env.GITHUB_CURRENT_REPO }}" \
+            --ref main \
+            -f "stage=${STAGE}"
+          echo "✅ 已触发构建"
+      -
+        name: TG Notification - On failure
+        uses: appleboy/telegram-action@master
+        if: ${{ failure() && env.ENABLE_TG_NOTIFICATION == 'true' }}
+        with:
+          to: ${{ secrets.TELE_CHAT_ID }}
+          token: ${{ secrets.TELE_BOT_TOKEN }}
+          message: |
+            ❌ ${{ github.workflow }} 执行失败！
+            ⚠️ 可能原因：MY_GITHUB_TOKEN 过期、权限不足或 GitHub API 异常
+            🔗 运行日志：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   del_runs:
     runs-on: ubuntu-latest
